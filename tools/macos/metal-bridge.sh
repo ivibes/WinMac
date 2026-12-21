@@ -181,7 +181,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 36
+#define ABI 37
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -619,6 +619,24 @@ static void make_resident(id<MTLAllocation> allocation)
     res_kick();
 }
 
+static int native_lod_bias_on(void)
+{
+#if WINMAC_HAVE_MTL4
+    static int v = -1;
+    if (v < 0) {
+        if (@available(macOS 26.0, *)) {
+            const char *e = getenv("WINMAC_METAL_NATIVE_LOD_BIAS");
+            v = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family >= 1010 ? 1 : 0);
+        } else {
+            v = 0;
+        }
+    }
+    return v;
+#else
+    return 0;
+#endif
+}
+
 static int mtl4_cmd_active(void);
 static void mtl4_cmd_init(void);
 static int mtl4_fx_enabled(void);
@@ -700,6 +718,8 @@ static NTSTATUS init(void *p)
         size_t tlen = sizeof(translated);
         if (sysctlbyname("sysctl.proc_translated", &translated, &tlen, NULL, 0) == 0 && translated == 1)
             hflags |= 2ull;
+        if (native_lod_bias_on())
+            hflags |= 4ull;
         a->host_flags = hflags;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
@@ -1124,10 +1144,14 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     if (guard && !strcmp(guard, "1")) {
         d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
         fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        d.fragmentFunction = [library newFunctionWithName:@"fg_guard_split_fragment"];
+        fg_guard_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
         const char *edge = getenv("WINMAC_METALFX_FG_EDGE");
         if (edge && !strcmp(edge, "1")) {
             d.fragmentFunction = [library newFunctionWithName:@"fg_edge_fragment"];
             fg_edge_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            d.fragmentFunction = [library newFunctionWithName:@"fg_edge_split_fragment"];
+            fg_edge_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
             fprintf(stderr, "winmac_metal: FG motion edge guard %s\n",
                     fg_edge_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
         }
@@ -2004,12 +2028,15 @@ static BOOL picture_fit_enabled(void)
     return !value || strcmp(value, "0") != 0;
 }
 
-// Fit the 16:9 picture to the drawable so this also works in Wine's borderless fullscreen.
-static MTLViewport picture_viewport(NSUInteger width, NSUInteger height, BOOL fit)
+// Fit the picture to the drawable keeping its own shape, so this also works in Wine's borderless fullscreen. The
+// shape is the presented texture's (`pw` x `ph`): a 16:10 or ultrawide output (WINMAC_OUTPUT=1920x1200) fills a
+// screen of its shape instead of being squeezed into 16:9. 0 for either: 16:9.
+static MTLViewport picture_viewport(NSUInteger width, NSUInteger height, BOOL fit, NSUInteger pw, NSUInteger ph)
 {
+    if (!pw || !ph) { pw = 16; ph = 9; }
     double w = width, h = height;
-    if (fit && width * 9 > height * 16) w = fmax(1, floor(h * 16 / 9));
-    if (fit && width * 9 < height * 16) h = fmax(1, floor(w * 9 / 16));
+    if (fit && (double)width * ph > (double)height * pw) w = fmax(1, floor(h * pw / ph));
+    if (fit && (double)width * ph < (double)height * pw) h = fmax(1, floor(w * ph / pw));
     return (MTLViewport){ floor((width - w) / 2), floor((height - h) / 2), w, h, 0, 1 };
 }
 
@@ -2360,7 +2387,9 @@ static NTSTATUS present(void *p)
         }
         id<MTLTexture> target = drawable.texture;
         BOOL fit = picture_fit_enabled();
-        MTLViewport viewport = picture_viewport(target.width, target.height, fit);
+        id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;
+        NSUInteger picture_w = picture.width, picture_h = picture.height;
+        MTLViewport viewport = picture_viewport(target.width, target.height, fit, picture_w, picture_h);
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -2633,7 +2662,7 @@ static NTSTATUS present(void *p)
                                 ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
                                 ipass.colorAttachments[0].loadAction = fit ? MTLLoadActionClear : MTLLoadActionDontCare;
                                 if (fit) ipass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-                                MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit);
+                                MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit, picture_w, picture_h);
                                 // The made frame goes through the spatial scaler as the real one does below
                                 // (WINMAC_METAL_PRESENT_FILTER=metalfx). Drawn nearest, every other frame was
                                 // scaled another way than the real ones.
@@ -2652,22 +2681,27 @@ static NTSTATUS present(void *p)
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
                                 if (fit) set_picture_viewport(ienc, iviewport);
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
-                                // The guard compares scene colours. Applying it over the
-                                // final composite can erase UI pixels that both scenes lack.
-                                if (fg_guard_pipeline && !reset_fg && !split) {
-                                    BOOL edge = fg_edge_pipeline && risky && !projected;
-                                    replayGuard = !iscaled && !edge;
+                                // The guard compares pre-HUD scene colours; under UI split, the split
+                                // variants compare src against cur_c and leave HUD texels untouched.
+                                id<MTLRenderPipelineState> guard_pso = split ? fg_guard_split_pipeline : fg_guard_pipeline;
+                                id<MTLRenderPipelineState> edge_pso = split ? fg_edge_split_pipeline : fg_edge_pipeline;
+                                if (guard_pso && !reset_fg && (!split || src)) {
+                                    BOOL edge = edge_pso && risky && !projected;
+                                    replayGuard = !split && !iscaled && !edge;
                                     uint32_t linear = filter == 1;
-                                    [ienc setRenderPipelineState:edge ? fg_edge_pipeline : fg_guard_pipeline];
+                                    [ienc setRenderPipelineState:edge ? edge_pso : guard_pso];
                                     if (edge) {
                                         float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, 0};
                                         [ienc setFragmentTexture:fg_motion_snap atIndex:3];
                                         [ienc setFragmentTexture:fg_depth_r32f atIndex:4];
+                                        if (split) [ienc setFragmentTexture:src atIndex:5];
                                         [ienc setFragmentBytes:params length:sizeof(params) atIndex:1];
                                         static dispatch_once_t notice;
                                         dispatch_once(&notice, ^{
                                             fprintf(stderr, "winmac_metal: FG motion edge guard active\n");
                                         });
+                                    } else if (split) {
+                                        [ienc setFragmentTexture:src atIndex:3];
                                     }
                                     [ienc setFragmentTexture:fg_prev_color atIndex:1];
                                     [ienc setFragmentTexture:cur_c atIndex:2];
@@ -3210,7 +3244,8 @@ static uint64_t ir_compat_flags(void)
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     // 0x100 stays off on Apple 7/8/9: there it gave flat-colour panels and a
     // black world (zeroed deferred lighting) on an M3 Max.
-    if (family < 1010) flags |= 8 | 32;
+    if (family < 1010) flags |= 32;
+    if (!native_lod_bias_on()) flags |= 8;
     if (native_samples) flags |= 32;
     // mac: no bounds checks on Apple 10; WINMAC_METAL_BOUNDS=1 keeps them. On a
     // 16 GB M5 with hardware rays, street walk at 960x544: GPU 64.7 to 62 ms a frame, 15.2 to 15.4-15.5 fps, the
@@ -4603,6 +4638,52 @@ static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
     return pipelines[dst_rgb9e5 ? 1 : 0];
 }
 
+// WINMAC_METALFX_TEMPORAL_CLAMP=1: clamp negative and non-finite color values to zero before the
+// temporal scaler. On Apple Silicon with native f16 (WINMAC_METAL_F16_RNE=1), very dark pixels can
+// acquire tiny negative values from rounding; the temporal scaler's history blend amplifies these
+// into green/magenta fringes at object edges in night scenes.
+static int mfx_temporal_clamp_enabled(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *e = getenv("WINMAC_METALFX_TEMPORAL_CLAMP");
+        enabled = e && (!strcmp(e, "1") || !strcasecmp(e, "on") || !strcasecmp(e, "true"));
+    });
+    return enabled;
+}
+
+static id<MTLComputePipelineState> mfx_temporal_clamp_pipeline(void)
+{
+    static id<MTLComputePipelineState> pso;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *source =
+            @"#include <metal_stdlib>\n"
+            @"using namespace metal;\n"
+            @"kernel void clamp(texture2d<float,access::read> color [[texture(0)]],\n"
+            @"                  texture2d<float,access::write> dst [[texture(1)]],\n"
+            @"                  uint2 p [[thread_position_in_grid]]) {\n"
+            @"    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;\n"
+            @"    float4 c = color.read(p);\n"
+            @"    c.rgb = select(float3(0.0f), max(c.rgb, 0.0f), isfinite(c.rgb));\n"
+            @"    dst.write(c, p);\n"
+            @"}";
+        NSError *error = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+        if (lib) {
+            id<MTLFunction> f = [lib newFunctionWithName:@"clamp"];
+            if (f) pso = [device newComputePipelineStateWithFunction:f error:&error];
+            if (!pso) fprintf(stderr, "winmac_metal: temporal clamp pipeline: %s\n",
+                error.localizedDescription.UTF8String ?: "?");
+        } else {
+            fprintf(stderr, "winmac_metal: temporal clamp library: %s\n",
+                error.localizedDescription.UTF8String ?: "?");
+        }
+    });
+    return pso;
+}
+
 struct mfx_finish_args { uint32_t w, h; float sharpness, pad; };
 
 static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
@@ -4697,6 +4778,8 @@ static NSUInteger mfx_out_w, mfx_out_h;
 static MTLTextureUsage mfx_out_usage;
 static id<MTLTexture> mfx_exp;
 static id<MTLTexture> mfx_unit_exp;
+static id<MTLTexture> mfx_clamp_tex;
+static u64 mfx_clamp_w, mfx_clamp_h, mfx_clamp_fmt, mfx_clamp_usage;
 
 // MetalFX temporal upscaling needs a process with a valid code signature.
 // Without one the Neural Engine refuses to compile the scaler's model. After
@@ -6900,8 +6983,36 @@ static NTSTATUS submit(void *p)
                                     exp_r16 = unit_exp;
                                 }
                             }
+                            // Clamp negative and non-finite color values before the temporal scaler
+                            // (WINMAC_METALFX_TEMPORAL_CLAMP=1) using a cached resident private texture.
+                            id<MTLTexture> temporal_color = color_view;
+                            if (mfx_temporal_clamp_enabled()
+                                && color_view.pixelFormat == MTLPixelFormatRGBA16Float
+                                && (color_view.usage & MTLTextureUsageShaderRead) != 0) {
+                                id<MTLComputePipelineState> cpso = mfx_temporal_clamp_pipeline();
+                                id<MTLTexture> clamp_color = cpso ? mfx_ensure_private_tex(
+                                    &mfx_clamp_tex, &mfx_clamp_w, &mfx_clamp_h, &mfx_clamp_fmt, &mfx_clamp_usage,
+                                    color_view.width, color_view.height, MTLPixelFormatRGBA16Float,
+                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | mfx_temporal.colorTextureUsage,
+                                    cb_retain) : nil;
+                                if (clamp_color) {
+                                    COMPUTE
+                                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                    [compute setComputePipelineState:cpso];
+                                    RESET_COMPUTE_CACHE();
+                                    [compute setTexture:color_view atIndex:0];
+                                    [compute setTexture:clamp_color atIndex:1];
+                                    [compute dispatchThreadgroups:
+                                        MTLSizeMake((color_view.width + 7) / 8,
+                                                    (color_view.height + 7) / 8, 1)
+                                        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                    compute_dirty = 1;
+                                    [cb_retain addObject:clamp_color];
+                                    temporal_color = clamp_color;
+                                }
+                            }
                             FLUSH_PRE_MFX();
-                            mfx_temporal.colorTexture = color_view;
+                            mfx_temporal.colorTexture = temporal_color;
                             mfx_temporal.depthTexture = depth_tex;
                             mfx_temporal.motionTexture = motion_tex;
                             mfx_temporal.outputTexture = out_tex;
@@ -8393,6 +8504,7 @@ static NTSTATUS wait_serial(void *p)
 // Private texture heap pools: separate long-lived render/depth targets (64 MiB
 // heaps) from streamed CPU-fed textures (32 MiB heaps) so transient loading
 // textures never pin render-target heaps and empty heaps reclaim cleanly.
+#include "tex-census.h"
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
 // Smaller texture heaps fragment less: a heap goes back to the system once its
@@ -8466,7 +8578,7 @@ static void prune_empty_tex_heaps(void)
     static _Atomic u64 last_say;
     if (getenv("WINMAC_METAL_MEMLOG")) {
         u64 n = now_ns(), l = atomic_load(&last_say);
-        if (n - l > 5000000000ull) { atomic_store(&last_say, n); say_memory("periodic"); }
+        if (n - l > 5000000000ull) { atomic_store(&last_say, n); say_memory("periodic"); tex_census_say(); }
     }
     NSUInteger keep[3];
     keep_heaps(keep);
@@ -8804,6 +8916,7 @@ static NTSTATUS make_texture(void *p)
         }
         if (!t) return 0;
         if (!pooled) { make_resident(t); atomic_fetch_add(&mem_tex, (long long)t.allocatedSize); }
+        tex_census_note(t, pooled);
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;
@@ -8813,7 +8926,7 @@ static NTSTATUS make_texture(void *p)
 
 // 10: a sampler that heaps can hold. Filters, address modes and the compare
 // function are MTLSampler* values; LOD clamps are float bits.
-struct sampler_args { u64 min, mag, mip, u, v, w, compare, reduction, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
+struct sampler_args { u64 min, mag, mip, u, v, w, compare, reduction, anisotropy, lod_min, lod_max, lod_bias, border, normalized, ok, handle, resource_id; };
 static NTSTATUS make_sampler(void *p)
 {
     struct sampler_args *a = p;
@@ -8841,6 +8954,20 @@ static NTSTATUS make_sampler(void *p)
         if (!(lod_max >= lod_min)) lod_max = lod_min;
         d.lodMinClamp = lod_min;
         d.lodMaxClamp = lod_max;
+#if WINMAC_HAVE_MTL4
+        if (native_lod_bias_on() && a->lod_bias) {
+            if (@available(macOS 26.0, *)) {
+                float lb = 0.0f;
+                uint32_t lb_bits = (uint32_t)a->lod_bias;
+                memcpy(&lb, &lb_bits, 4);
+                if (isfinite(lb)) {
+                    if (lb < -16.0f) lb = -16.0f;
+                    else if (lb > 15.999f) lb = 15.999f;
+                    d.lodBias = lb;
+                }
+            }
+        }
+#endif
         d.borderColor = (MTLSamplerBorderColor)a->border;
         d.normalizedCoordinates = a->normalized != 0;
         d.supportArgumentBuffers = YES;
