@@ -3,6 +3,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #include <IOKit/IOCFPlugIn.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <IOKit/usb/IOUSBHostFamilyDefinitions.h>
 #include <IOKit/usb/IOUSBLib.h>
 #include <math.h>
@@ -338,6 +339,7 @@ static bool gip_read(GipInterface usb, UInt8 in, UInt8 out, UInt16 in_size,
 
     static uint64_t generation;
     GipSample sample = { .connection = ++generation };
+    IOPMAssertionID display = kIOPMNullAssertionID;
     unsigned announce_retries = 0;
     fprintf(stderr, "winmac: opened wired GIP %04x:%04x, waiting for input\n", vendor, product);
 
@@ -370,8 +372,16 @@ static bool gip_read(GipInterface usb, UInt8 in, UInt8 out, UInt16 in_size,
                 break;
         } else if (gip_decode(data, n, &sample)) {
             gip_publish(sample);
+            // Raw USB reports do not reset the macOS display idle timer.
+            // Request once per connection, outside the input lock.
             if (sample.packet == 1) {
                 fprintf(stderr, "winmac: wired GIP %04x:%04x active\n", vendor, product);
+                IOReturn pm = IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleDisplaySleep,
+                    kIOPMAssertionLevelOn, CFSTR("WinMac wired controller"), &display);
+                if (pm != kIOReturnSuccess) {
+                    display = kIOPMNullAssertionID;
+                    fprintf(stderr, "winmac: cannot keep display awake (0x%x)\n", (unsigned)pm);
+                }
             }
         }
     }
@@ -380,6 +390,7 @@ static bool gip_read(GipInterface usb, UInt8 in, UInt8 out, UInt16 in_size,
         gip_publish((GipSample){0});
         fprintf(stderr, "winmac: wired GIP %04x:%04x disconnected\n", vendor, product);
     }
+    if (display != kIOPMNullAssertionID) IOPMAssertionRelease(display);
     return sample.packet > 0;
 }
 

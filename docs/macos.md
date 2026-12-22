@@ -672,7 +672,9 @@ command. These model-specific paths have only been tested with simulated input.
 A valid report selects the wired pad for slot zero. Keyboard and mouse remain available.
 A native DualSense takes priority. Wine resumes when neither native pad supplies input.
 Button mappings and stick dead zones still apply. Vibration, headset audio, guide and extra
-buttons are unsupported.
+buttons are unsupported. After the first valid report the display stays awake even when paused.
+Unplug the controller or quit the game to release the request. The launcher alone leaves
+display sleep unchanged.
 
 Run `sh tools/metal/bridge/test-wired-gip.sh` for offline tests on Apple Silicon and Rosetta.
 For a hardware check, rebuild the standard Metal bridge and add `--live` to the test command.
