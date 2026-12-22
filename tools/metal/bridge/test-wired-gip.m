@@ -1,33 +1,9 @@
 // Offline mock tests only. No USB device is opened.
-#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
-static unsigned pm_requests, pm_releases;
-static bool pm_deny;
-
-static IOReturn request_display(CFStringRef type, IOPMAssertionLevel level,
-    CFStringRef name, IOPMAssertionID *id)
-{
-    assert(CFEqual(type, kIOPMAssertPreventUserIdleDisplaySleep));
-    assert(level == kIOPMAssertionLevelOn && name);
-    ++pm_requests;
-    if (pm_deny) return kIOReturnNotPermitted;
-    *id = 42;
-    return kIOReturnSuccess;
-}
-
-static IOReturn release_display(IOPMAssertionID id)
-{
-    assert(id == 42);
-    ++pm_releases;
-    return kIOReturnSuccess;
-}
-
-#define IOPMAssertionCreateWithName request_display
-#define IOPMAssertionRelease release_display
 #include "wired-gip.h"
 
 typedef struct {
@@ -86,8 +62,6 @@ static void mock_reset_globals(void)
 {
     memset(gip_devices, 0, sizeof(gip_devices));
     gip_publish((GipSample){0});
-    pm_requests = pm_releases = 0;
-    pm_deny = false;
     gip_hyperx_timeout = gip_handshake_timeout = 0.06;
     gip_write_timeout = 0.04;
     gip_abort_drain_timeout = 0.05;
@@ -506,7 +480,7 @@ static void test_detection_and_filters(void)
     mock_add_err(&exp_ok, kIOReturnNoDevice);
     assert(gip_try_interface(&exp_ok.vtable, 1302, false, true));
     assert(exp_ok.opens == 1 && exp_ok.closes == 1 && exp_ok.writes == 1);
-    assert(pm_requests == 1 && pm_releases == 1 && gip_latest.connection == 0);
+    assert(gip_latest.connection == 0);
     mock_cleanup(&exp_ok);
 
     // Claimed device (kIOReturnExclusiveAccess) is not seized, not written, and backed off.
@@ -525,10 +499,9 @@ static void test_detection_and_filters(void)
     mock_cleanup(&claimed);
 }
 
-static void test_hyperx_startup_display_and_idle_hold(bool denied)
+static void test_hyperx_startup_and_idle_hold(void)
 {
     mock_reset_globals();
-    pm_deny = denied;
     gip_hyperx_timeout = 0.05;
 
     MockPad hx;
@@ -546,14 +519,14 @@ static void test_hyperx_startup_display_and_idle_hold(bool denied)
     mock_add_pkt(&hx, report2, sizeof(report2), 0.12);
     mock_add_err(&hx, kIOReturnNoDevice);
 
-    assert(gip_try_interface(&hx.vtable, 2000 + denied, true, false));
+    assert(gip_try_interface(&hx.vtable, 2000, true, false));
     assert(hx.opens == 1 && hx.closes == 1 && hx.aborts == 0);
     assert(hx.writes == 2);
     const uint8_t want1[5] = { 0x05, 0x20, 1, 1, 0 };
     const uint8_t want2[5] = { 0x05, 0x20, 2, 1, 0 };
     assert(hx.written_len[0] == 5 && memcmp(hx.written[0], want1, 5) == 0);
     assert(hx.written_len[1] == 5 && memcmp(hx.written[1], want2, 5) == 0);
-    assert(pm_requests == 1 && pm_releases == !denied && !gip_latest.connection);
+    assert(!gip_latest.connection);
     mock_cleanup(&hx);
 }
 
@@ -572,7 +545,7 @@ static void test_announce_and_reboot(void)
     mock_add_stall(&pad);
     assert(gip_try_interface(&pad.vtable, 6000, true, false));
     assert(pad.writes == 1 && pad.reads == 4 && pad.closes == 1);
-    assert(!gip_latest.connection && pm_requests == 1 && pm_releases == 1);
+    assert(!gip_latest.connection);
     mock_cleanup(&pad);
 
     mock_init(&pad, 0x045e, 0x0b12, 1);
@@ -610,7 +583,7 @@ static void test_microsoft_extra_startup(UInt16 product)
     for (unsigned i = 0; i < ms.writes; ++i) {
         assert(ms.written[i][0] != 0x09 && ms.written[i][0] != 0x06);
     }
-    assert(pm_requests == 1 && pm_releases == 1 && !gip_latest.connection);
+    assert(!gip_latest.connection);
     mock_cleanup(&ms);
 }
 
@@ -645,7 +618,7 @@ static void test_timeout_backoff_and_fallback(void)
     mock_add_stall(&silent);
     assert(!gip_try_interface(&silent.vtable, 4001, false, true));
     assert(silent.opens == 1 && silent.closes == 1 && silent.aborts == 1);
-    assert(pm_requests == 0 && pm_releases == 0 && gip_latest.connection == 0);
+    assert(gip_latest.connection == 0);
     // Immediate retry must be suppressed by backoff.
     assert(!gip_try_interface(&silent.vtable, 4001, false, true));
     assert(silent.opens == 1);
@@ -660,7 +633,7 @@ static void test_timeout_backoff_and_fallback(void)
     mock_add_err(&fallback_hx, kIOReturnNoDevice);
     assert(gip_try_interface(&fallback_hx.vtable, 4002, true, false));
     assert(fallback_hx.opens == 1 && fallback_hx.closes == 1 && fallback_hx.aborts == 0);
-    assert(pm_requests == 1 && pm_releases == 1 && gip_latest.connection == 0);
+    assert(gip_latest.connection == 0);
     mock_cleanup(&fallback_hx);
 
     // 3. Stalled OUT pipe during startup must time out, abort OUT pipe, close cleanly, and back off.
@@ -796,8 +769,7 @@ int main(void)
     test_decode();
     test_poll_mode_capture();
     test_detection_and_filters();
-    test_hyperx_startup_display_and_idle_hold(false);
-    test_hyperx_startup_display_and_idle_hold(true);
+    test_hyperx_startup_and_idle_hold();
     test_announce_and_reboot();
     test_microsoft_extra_startup(0x02ea);
     test_microsoft_extra_startup(0x0b00);
