@@ -16,6 +16,13 @@ static void hdr_ui_reset(void)
     memset(&hdr_ui, 0, sizeof hdr_ui);
 }
 
+// On M3 Max, 32 by 8 covers 1080p with a quarter as many groups as 8 by 8.
+// dispatchThreads also handles partial groups at other output sizes.
+static inline MTLSize hdr_ui_group_size(void)
+{
+    return MTLSizeMake(32, 8, 1);
+}
+
 // Convert the uncomposited scene (nits) into the same ST 2084 space as
 // the final picture. MetalFX receives the latter as its composited UI.
 static BOOL hdr_ui_prepare(void)

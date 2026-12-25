@@ -38,9 +38,11 @@ int main(void)
         device = MTLCreateSystemDefaultDevice();
         if (device && winmac_family(device) == 1009) {
             gpu_family = 1009;
+            // Exercise full and partial groups on both axes.
+            enum { width = 37, height = 9 };
             id<MTLTexture> (^tex)(MTLPixelFormat) = ^id<MTLTexture>(MTLPixelFormat fmt) {
                 MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                    width:8 height:8 mipmapped:NO];
+                    width:width height:height mipmapped:NO];
                 d.storageMode = MTLStorageModeShared;
                 d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
                 if (fmt == MTLPixelFormatRGB10A2Unorm) d.usage |= MTLTextureUsageShaderWrite;
@@ -86,24 +88,27 @@ int main(void)
             hdr_ui_reset();
             fg_ui_split_enabled = NO;
             assert(hdr_ui_prepare());
-            uint32_t pixels[64];
-            for (int i = 0; i < 64; ++i) pixels[i] = i ? ((15u<<6) | (15u<<17) | (15u<<27)) : 0;
-            MTLRegion r = MTLRegionMake2D(0, 0, 8, 8);
-            [scene replaceRegion:r mipmapLevel:0 withBytes:pixels bytesPerRow:32];
+            uint32_t pixels[width * height];
+            for (int i = 0; i < width * height; ++i) pixels[i] = i ? ((15u<<6) | (15u<<17) | (15u<<27)) : 0;
+            MTLRegion r = MTLRegionMake2D(0, 0, width, height);
+            [scene replaceRegion:r mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof(uint32_t) * width];
             id<MTLCommandQueue> q = [device newCommandQueue];
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce setComputePipelineState:hdr_ui_encode];
             [ce setTexture:scene atIndex:0];
             [ce setTexture:pq atIndex:1];
-            [ce dispatchThreads:MTLSizeMake(8,8,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+            [ce dispatchThreads:MTLSizeMake(width,height,1) threadsPerThreadgroup:hdr_ui_group_size()];
             [ce endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
             assert(cb.status == MTLCommandBufferStatusCompleted);
-            [pq getBytes:pixels bytesPerRow:32 fromRegion:r mipmapLevel:0];
+            [pq getBytes:pixels bytesPerRow:sizeof(uint32_t) * width fromRegion:r mipmapLevel:0];
             assert(pixels[0] == 0xc0000000u);
-            for (int c = 0; c < 3; ++c) assert(abs((int)((pixels[1] >> (10*c)) & 1023) - 153) <= 1);
+            for (int i = 1; i < width * height; ++i) {
+                assert(pixels[i] >> 30 == 3);
+                for (int c = 0; c < 3; ++c) assert(abs((int)((pixels[i] >> (10*c)) & 1023) - 153) <= 1);
+            }
             puts("HDR UI pass sequence, copy destination and GPU PQ values passed");
         }
     }

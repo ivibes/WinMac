@@ -1372,7 +1372,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             M4_RESET_C();
                             [at_c setTexture:scene.gpuResourceID atIndex:0];
                             [at_c setTexture:clean.gpuResourceID atIndex:1];
-                            [ce4 dispatchThreads:MTLSizeMake(scene.width, scene.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                            [ce4 dispatchThreads:MTLSizeMake(scene.width, scene.height, 1) threadsPerThreadgroup:hdr_ui_group_size()];
                             ce4_stages_dirty |= MTLStageDispatch;
                             compute_dirty = 1;
                             [cb_retain addObjectsFromArray:@[scene, clean]];
